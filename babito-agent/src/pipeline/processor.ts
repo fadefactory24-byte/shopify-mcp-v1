@@ -207,9 +207,10 @@ export class MessageProcessor {
   };
 
   /**
-   * Outside business hours the AI stays quiet and the message waits for the next opening (one short
-   * acknowledgment per night). Not for staff-owned chats, blocked contacts, emergencies, or chat apps whose
-   * 24h reply window would close before the store opens.
+   * Outside business hours the AI stays quiet and the message waits for the next opening. The customer gets ONE
+   * short acknowledgment per waiting period (it lasts until the oldest waiting message is answered), however long
+   * the wait is and however often the sweeper looks at the message again. Not for staff-owned chats, blocked
+   * contacts, emergencies, or chat apps whose 24h reply window would close before the store opens.
    */
   private async holdForBusinessHours(conversationId: string): Promise<boolean> {
     const conv = await repo.getConversation(this.db, conversationId);
@@ -219,8 +220,8 @@ export class MessageProcessor {
     const settings = await this.deps.knowledge.settings();
     if (!settings.botEnabled || !settings.businessHours) return false;
     if (businessClock(settings.businessHours).staffAvailableNow) return false;
-    const { rows } = await this.db.query<{ body: string | null; created_at: string }>(
-      `select body, created_at from messages where conversation_id = $1 and direction = 'inbound' and status = 'received' order by created_at asc`,
+    const { rows } = await this.db.query<{ id: string; body: string | null; created_at: string }>(
+      `select id, body, created_at from messages where conversation_id = $1 and direction = 'inbound' and status = 'received' order by created_at asc`,
       [conversationId],
     );
     if (rows.length === 0) return false;
@@ -230,9 +231,7 @@ export class MessageProcessor {
       const oldest = new Date(rows[0]!.created_at).getTime();
       if (!opens || opens.getTime() - oldest > 20 * 3600_000) return false; // would outlast the 24h reply window
     }
-    const acked = conv.context.after_hours_ack_at && Date.now() - new Date(conv.context.after_hours_ack_at).getTime() < 12 * 3600_000;
-    if (!acked) {
-      await repo.updateConversationContext(this.db, conversationId, { ...conv.context, after_hours_ack_at: new Date().toISOString() });
+    if (await repo.claimAfterHoursAck(this.db, conversationId, rows[0]!.id)) {
       const lang = detectLanguage(rows.map((r) => r.body ?? "").join("\n")) ?? conv.language ?? customer.preferred_language ?? "he";
       await this.sendReply(conv, customer, MessageProcessor.AFTER_HOURS_ACK[lang] ?? MessageProcessor.AFTER_HOURS_ACK.he!, null, "system");
       this.log.info({ event: "after_hours_ack", conversationId }, "message held until business hours");

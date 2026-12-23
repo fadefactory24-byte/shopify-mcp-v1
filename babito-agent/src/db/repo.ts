@@ -21,6 +21,8 @@ export interface ConversationContext {
   rate_limit_notified_at?: string;
   /** When the "we'll reply in business hours" acknowledgment was last sent. */
   after_hours_ack_at?: string;
+  /** The oldest waiting inbound message that acknowledgment covered: one acknowledgment per waiting period. */
+  after_hours_ack_for?: string;
   /** Message count covered by the rolling summary. */
   summarized_count?: number;
 }
@@ -202,6 +204,22 @@ export const repo = {
 
   async updateConversationContext(db: Db, id: string, context: ConversationContext) {
     await db.query(`update conversations set context = $2::jsonb where id = $1`, [id, JSON.stringify(context)]);
+  },
+
+  /**
+   * Claim the after-hours acknowledgment for the waiting period whose oldest waiting message is `messageId`.
+   * Returns true for exactly one caller per period (the update is a single atomic statement), so the
+   * acknowledgment is never sent twice, however often or concurrently the conversation is looked at.
+   */
+  async claimAfterHoursAck(db: Db, conversationId: string, messageId: string, at = new Date()): Promise<boolean> {
+    const { rows } = await db.query(
+      `update conversations
+          set context = coalesce(context, '{}'::jsonb) || jsonb_build_object('after_hours_ack_at', $3::text, 'after_hours_ack_for', $2::text)
+        where id = $1 and (context->>'after_hours_ack_for') is distinct from $2::text
+        returning id`,
+      [conversationId, messageId, at.toISOString()],
+    );
+    return rows.length > 0;
   },
 
   async setConversationLanguage(db: Db, id: string, lang: Lang) {

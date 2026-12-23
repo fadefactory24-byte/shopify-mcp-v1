@@ -1525,6 +1525,46 @@ describe("replies only in business hours (REPLY_ONLY_IN_BUSINESS_HOURS)", () => 
     expect(h.mail.replies.map((r) => r.text)).toEqual(["קיבלנו את פנייתך ונחזור אלייך בשעות הפעילות שלנו.\nצוות BABITO"]);
   });
 
+  it("one acknowledgment per waiting period: a mail that waits all weekend is not acknowledged again by the sweeper", async () => {
+    await hoursHarness();
+    at("2026-10-16T11:00:00Z");
+    await h.email!.poll(); // sets the watermark
+    at("2026-10-16T12:00:00Z"); // Fri 15:00 IDT, closed until Sunday 09:00
+    h.mail.receive("dana@example.com", "היי, מתי זה מגיע?");
+    await h.email!.poll();
+    await h.processor.drain();
+    const ack = "קיבלנו את פנייתך ונחזור אלייך בשעות הפעילות שלנו.\nצוות BABITO";
+    expect(h.mail.replies.map((r) => r.text)).toEqual([ack]);
+    // The sweeper keeps finding the waiting mail: Sat 03:30, Sat 16:00, Sun 02:00 (each more than 12 h after the previous look).
+    for (const iso of ["2026-10-17T00:30:00Z", "2026-10-17T13:00:00Z", "2026-10-17T23:00:00Z"]) {
+      at(iso);
+      await h.processor.sweep();
+      await h.processor.drain();
+    }
+    expect(h.llm.requests).toHaveLength(0);
+    expect(h.mail.replies.map((r) => r.text)).toEqual([ack]);
+    // Sunday 09:30: the store is open and the AI answers once.
+    at("2026-10-18T06:30:00Z");
+    h.llm.push(say("היי דנה, בודקים."));
+    await h.processor.sweep();
+    await h.processor.drain();
+    expect(h.mail.replies.map((r) => r.text)).toEqual([ack, "היי דנה, בודקים."]);
+  });
+
+  it("a new message the next night starts a new waiting period and is acknowledged again", async () => {
+    await hoursHarness();
+    const ack = "קיבלנו את פנייתך ונחזור אלייך בשעות הפעילות שלנו.\nצוות BABITO";
+    at("2026-10-14T20:00:00Z"); // Wed 23:00 IDT
+    await h.customerSays(textWebhook(CUSTOMER_PHONE, "שלום, איפה ההזמנה שלי?"));
+    at("2026-10-15T07:30:00Z"); // Thu 10:30: answered
+    h.llm.push(say("היי, בודקים את ההזמנה."));
+    await h.processor.sweep();
+    await h.processor.drain();
+    at("2026-10-15T20:00:00Z"); // Thu 23:00 IDT: a new question
+    await h.customerSays(textWebhook(CUSTOMER_PHONE, "עוד שאלה", { id: "wamid.night3" }));
+    expect(h.whatsapp.sent.map((m) => m.body)).toEqual([ack, "היי, בודקים את ההזמנה.", ack]);
+  });
+
   it("during business hours nothing changes", async () => {
     await hoursHarness();
     at("2026-10-15T07:30:00Z"); // Thu 10:30
