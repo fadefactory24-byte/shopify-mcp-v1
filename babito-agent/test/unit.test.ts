@@ -269,9 +269,12 @@ describe("formatting & history", () => {
   it("builds alternating history starting with the user and labels staff", () => {
     const row = (direction: "inbound" | "outbound", author: any, body: string) => ({ id: body, conversation_id: "c", customer_id: "u", direction, author, wa_message_id: null, type: "text", body, status: "processed", attempts: 0, error: null, created_at: "" });
     const h = buildHistory([row("outbound", "ai", "hello"), row("inbound", "customer", "a"), row("inbound", "customer", "b"), row("outbound", "human_agent", "hi from staff")]);
-    expect(h.map((m) => m.role)).toEqual(["user", "assistant"]);
-    expect((h[0]!.content[0] as any).text).toBe("a\nb");
-    expect((h[1]!.content[0] as any).text).toContain("[team member wrote]");
+    // Our own opening message is kept (the customer may be answering it), behind a note that starts the history.
+    expect(h.map((m) => m.role)).toEqual(["user", "assistant", "user", "assistant"]);
+    expect((h[0]!.content[0] as any).text).toContain("starts with a message from BABITO");
+    expect((h[1]!.content[0] as any).text).toBe("hello");
+    expect((h[2]!.content[0] as any).text).toBe("a\nb");
+    expect((h[3]!.content[0] as any).text).toContain("[team member wrote]");
   });
   it("business clock respects Israel time", () => {
     const hours = { timezone: "Asia/Jerusalem", days: { sun: ["09:00", "18:00"] as [string, string], sat: null } } as any;

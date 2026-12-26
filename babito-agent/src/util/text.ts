@@ -42,6 +42,24 @@ const QUOTE_START = [
   /^_{5,}$/,
 ];
 
+const YEAR = /(?<![\d٠-٩])(?:20\d{2}|٢٠[٠-٩]{2})(?![\d٠-٩])/;
+const CLOCK = /[\d٠-٩]{1,2}:[\d٠-٩]{2}/;
+/** Who wrote it, at the very end of the line: <address> with at most two words after it, or "wrote" after an address or our name. */
+const WRITER =
+  /<\s?[^<>\s]+@[^<>\s]+>+(?:\s+\S{1,12}){0,2}\s?:$|(?:\S@\S+|\bbabito\b.*)\s(?:wrote|כתב|כתבה|כתב\/ה|كتب|كتبت|написала?|написал\(а\)):$/i;
+
+/**
+ * The line a mail app writes above a quoted email, in any language: full date, time, who wrote it, colon. Phones and
+ * webmails word it differently: "ב-15 בספט׳ 2026, בשעה 16:43, BABITO <a@b.com> כתב/ה:", "في الأحد، ٣ مايو ٢٠٢٦، ٠٩:٥٢
+ * BABITO <a@b.com> كتب:". In plain-text mail the end can wrap to the next line. Everything after it is dropped, so a
+ * customer's own sentence with a date ("ב-17.11.2026 בשעה 17:30 השליח כתב:") must not match.
+ */
+function isQuoteHeader(line: string, next: string): boolean {
+  const dated = (s: string) => YEAR.test(s) && CLOCK.test(s);
+  if (line.length > 300 || !dated(line)) return false;
+  return WRITER.test(line) || (!line.endsWith(":") && next.length <= 80 && !dated(next) && WRITER.test(`${line} ${next}`));
+}
+
 /**
  * Removes the quoted earlier email from a customer's reply ("On ... wrote:", "בתאריך ... מאת ...:",
  * Outlook "From:/Sent:" header blocks, "> ..." lines). Quoted text is ours (bilingual notification
@@ -54,6 +72,7 @@ export function stripQuotedReply(text: string): string {
   for (let i = 0; i < lines.length; i++) {
     const line = lines[i]!.replace(BIDI_MARKS, "").trim();
     if (QUOTE_START.some((re) => re.test(line))) break;
+    if (isQuoteHeader(line, (lines[i + 1] ?? "").replace(BIDI_MARKS, "").trim())) break;
     if (/^(from|מאת|من):\s*\S/i.test(line) && (/\b(sent|date):/i.test(line) || lines.slice(i + 1, i + 4).some((l) => /^(sent|date|נשלח|נשלחה):/i.test(l.replace(BIDI_MARKS, "").trim())))) break;
     if (line.startsWith(">")) continue;
     kept.push(lines[i]!);

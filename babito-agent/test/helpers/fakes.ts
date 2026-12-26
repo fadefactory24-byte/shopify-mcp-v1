@@ -1,7 +1,7 @@
 import { createHmac } from "node:crypto";
 import type { ChatBlock, LLMProvider, LLMRequest, LLMResponse } from "../../src/agent/llm.js";
 import type { HandoffNotice, HandoffNotifier, WaitingNotice } from "../../src/pipeline/handoff.js";
-import type { InboxMessage, MailApi, SentMessage } from "../../src/email/graph.js";
+import type { InboxMessage, MailApi, MailDetails, SentMessage, ThreadMail } from "../../src/email/graph.js";
 import { ShopifyError } from "../../src/shopify/client.js";
 import type { CatalogItem, OrderDetail, ProductDetail, ShopifyService } from "../../src/shopify/service.js";
 import type { TrackingService, TrackingStatus } from "../../src/tracking/tracking.js";
@@ -310,12 +310,31 @@ export class FakeMail implements MailApi {
   replies: { messageId: string; text: string; id: string }[] = [];
   mails: { to: string[]; subject: string; text: string }[] = [];
   flags: { messageId: string; category: string }[] = [];
+  /** Everything in the mailbox, for reading conversations (the real one also holds what staff sent from Outlook). */
+  mailbox: ThreadMail[] = [];
+  /** Full text and attachments per message; the default is the message's own text with nothing attached. */
+  details: Record<string, Partial<MailDetails>> = {};
+  /** Set to make one kind of mailbox reading fail. */
+  failReading = new Set<"details" | "conversation" | "recent">();
   private n = 0;
   async listInbox(since: Date) {
     return this.inbox.filter((m) => new Date(m.receivedAt) >= since);
   }
   async listSent(since: Date) {
     return this.sent.filter((m) => new Date(m.sentAt) >= since);
+  }
+  async getDetails(messageId: string): Promise<MailDetails> {
+    if (this.failReading.has("details")) throw new Error("Graph 503");
+    const m = this.inbox.find((x) => x.id === messageId);
+    return { conversationId: m?.conversationId ?? null, fullText: m?.text ?? "", attachments: [], ...this.details[messageId] };
+  }
+  async listConversation(conversationId: string) {
+    if (this.failReading.has("conversation")) throw new Error("Graph 503");
+    return this.mailbox.filter((m) => m.conversationId === conversationId);
+  }
+  async listWith(address: string) {
+    if (this.failReading.has("recent")) throw new Error("Graph 503");
+    return this.mailbox.filter((m) => m.fromAddress === address || m.toAddresses.includes(address));
   }
   async reply(messageId: string, text: string) {
     const id = `sent-${++this.n}`;

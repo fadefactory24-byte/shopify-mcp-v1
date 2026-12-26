@@ -2,7 +2,7 @@ import type { Db } from "../db/client.js";
 import { repo } from "../db/repo.js";
 import type { Logger } from "../logger.js";
 import type { WhatsAppSender } from "../whatsapp/client.js";
-import type { InboxMessage, MailApi } from "./graph.js";
+import type { InboxMessage, MailApi, MailDetails, ThreadMail } from "./graph.js";
 import { stripQuotedReply } from "../util/text.js";
 import { isSocialHandle, socialIdOf, socialPlatformOf } from "../social/webhook.js";
 
@@ -96,12 +96,67 @@ export function parseShopifyContactForm(m: InboxMessage): { email: string; name:
   return { email, name: valueAfter(NAME_LABEL, true), message: message.slice(0, 4000) };
 }
 
+const bareSubject = (subject: string) => subject.replace(/^(re|fw|fwd|השב|העבר)\s*:\s*/gi, "").trim();
+
 /** Text of an inbound email for the AI: subject on the first message of a thread, capped. */
 function inboundText(m: InboxMessage): string | null {
   const body = stripQuotedReply(m.text).replace(/\n{3,}/g, "\n\n").trim().slice(0, 4000);
-  const subject = m.subject.replace(/^(re|fw|fwd|השב|העבר)\s*:\s*/gi, "").trim();
+  const subject = bareSubject(m.subject);
   const parts = [subject && !body.startsWith(subject) ? `[Subject: ${subject}]` : "", body].filter(Boolean);
   return parts.length ? parts.join("\n") : null;
+}
+
+/** One earlier email between BABITO and a customer. */
+export interface SituationMail {
+  id: string;
+  ours: boolean;
+  subject: string;
+  text: string;
+  sentAt: string;
+}
+
+/**
+ * What the mailbox knows beyond the stored chat. The stored chat starts with the customer's first
+ * email, so an email we sent first (a question to a buyer, a mail staff wrote from Outlook) is not in it.
+ */
+export interface MailSituation {
+  /** Earlier emails between us and this customer, oldest first. */
+  mails: SituationMail[];
+  /** Facts about the emails being answered, by message id: what is attached, which email they quote. */
+  notes: Record<string, string>;
+  /** The mailbox could not be read: something we sent may be missing. */
+  incomplete: boolean;
+}
+
+const MAX_SITUATION_MAILS = 8;
+const MAX_PENDING_LOOKUPS = 5;
+/** Smaller inline images are signature logos and icons, not something the customer sent us. */
+const MIN_INLINE_PHOTO_BYTES = 20_000;
+
+function attachmentNote(files: MailDetails["attachments"]): string | null {
+  const sent = files.filter((f) => !f.inline || f.size >= MIN_INLINE_PHOTO_BYTES);
+  if (sent.length === 0) return null;
+  const images = sent.filter((f) => f.contentType.startsWith("image/")).length;
+  const videos = sent.filter((f) => f.contentType.startsWith("video/")).length;
+  const other = sent.length - images - videos;
+  const parts = [images ? `${images} photo(s)` : "", videos ? `${videos} video(s)` : "", other ? `${other} file(s)` : ""].filter(Boolean);
+  return `[attached to this email: ${parts.join(", ")}. The team can open them, you can't see them.]`;
+}
+
+/** The earlier email quoted under the customer's text, e.g. an automatic order notice that is not in our mailbox. */
+function quotedNote(fullText: string): string | null {
+  const full = fullText.replace(/\r/g, "").trim();
+  // The added first line: without any text of their own (only a photo), stripQuotedReply would return the quote itself.
+  const own = stripQuotedReply(`.\n${full}`).slice(1).trim();
+  if (!full.startsWith(own)) return null;
+  const quoted = full
+    .slice(own.length)
+    .replace(/https?:\/\/\S+/g, "")
+    .replace(/[ \t]+/g, " ")
+    .replace(/\n\s*\n+/g, "\n")
+    .trim()
+    .slice(0, 1200);
+  return quoted ? `[under their text they quoted an earlier email, shown below; the quote is not their words]\n${quoted}\n[end of the quote]` : null;
 }
 
 const normalize = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 200);
@@ -245,6 +300,69 @@ export class EmailChannel {
     if (replyTo) return { waMessageId: await this.deps.mail.reply(replyTo, body) };
     await this.deps.mail.sendMail([address], "BABITO", body);
     return { waMessageId: `email-new-${this.now()}` };
+  }
+
+  /**
+   * Read the mailbox around the emails about to be answered: every email between us and this customer
+   * (also ones we sent before they ever wrote), what is attached and what they quote. Never throws.
+   */
+  async situation(handle: string, pending: { id: string; contactForm: boolean }[]): Promise<MailSituation> {
+    const address = emailOf(handle)!;
+    const mailbox = this.deps.mailbox.toLowerCase();
+    const failed = new Set<string>();
+    const attempt = async <T>(what: string, run: () => Promise<T>, fallback: T): Promise<T> => {
+      try {
+        return await run();
+      } catch (err) {
+        failed.add(what);
+        this.deps.log.warn({ event: "mail_situation_failed", what, err: String(err) }, "could not read part of the mailbox");
+        return fallback;
+      }
+    };
+
+    // One request at a time: Outlook allows four per mailbox, and other customers are answered at the same moment.
+    // A contact-form notification is Shopify's email: its thread and files are not the customer's.
+    const details: { id: string; details: MailDetails | null }[] = [];
+    for (const p of pending.filter((x) => !x.contactForm).slice(-MAX_PENDING_LOOKUPS)) {
+      details.push({ id: p.id, details: await attempt<MailDetails | null>("details", () => this.deps.mail.getDetails(p.id), null) });
+    }
+    const conversations = [...new Set(details.flatMap((d) => (d.details?.conversationId ? [d.details.conversationId] : [])))];
+    const threads: ThreadMail[] = [];
+    for (const c of conversations) threads.push(...(await attempt<ThreadMail[]>("conversation", () => this.deps.mail.listConversation(c), [])));
+    const recent = await attempt<ThreadMail[]>("recent", () => this.deps.mail.listWith(address), []);
+
+    // Only mail between us and this address: Outlook can put other people's mail in the same conversation.
+    const ours = (m: ThreadMail) => m.fromAddress === mailbox && m.toAddresses.includes(address);
+    const pendingIds = new Set(pending.map((p) => p.id));
+    const byId = new Map<string, ThreadMail>();
+    for (const m of [...threads, ...recent]) {
+      if (!pendingIds.has(m.id) && (ours(m) || m.fromAddress === address)) byId.set(m.id, m);
+    }
+    const at = (m: ThreadMail) => new Date(m.sentAt).getTime();
+    const inThread = (m: ThreadMail) => (m.conversationId !== null && conversations.includes(m.conversationId) ? 1 : 0);
+    const mails = [...byId.values()]
+      .sort((a, b) => inThread(b) - inThread(a) || at(b) - at(a)) // the thread itself first, then the newest
+      .slice(0, MAX_SITUATION_MAILS)
+      .sort((a, b) => at(a) - at(b));
+
+    const notes: Record<string, string> = {};
+    for (const { id, details: d } of details) {
+      if (!d) continue;
+      const answersOurs = mails.some((m) => ours(m) && m.conversationId === d.conversationId);
+      const note = [attachmentNote(d.attachments), answersOurs ? null : quotedNote(d.fullText)].filter(Boolean).join("\n");
+      if (note) notes[id] = note;
+    }
+    return {
+      mails: mails.map((m) => ({
+        id: m.id,
+        ours: ours(m),
+        subject: bareSubject(m.subject),
+        text: stripQuotedReply(m.text).replace(/\n{3,}/g, "\n\n").trim().slice(0, 1500) || "(no text)",
+        sentAt: m.sentAt,
+      })),
+      notes,
+      incomplete: failed.has("details") || failed.has("conversation") || (failed.has("recent") && !mails.some(ours)),
+    };
   }
 
   /** Handoff on an email conversation: flag the customer's latest email for staff in Outlook. */

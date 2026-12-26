@@ -32,9 +32,35 @@ export interface SentMessage {
   sentAt: string;
 }
 
+/** One email of a conversation, any folder, either direction. */
+export interface ThreadMail {
+  id: string;
+  conversationId: string | null;
+  subject: string;
+  fromAddress: string;
+  /** To and Cc. */
+  toAddresses: string[];
+  /** This email's own text (quoted history removed), plain text. */
+  text: string;
+  sentAt: string;
+}
+
+export interface MailDetails {
+  conversationId: string | null;
+  /** The whole body, quoted history included, plain text. */
+  fullText: string;
+  attachments: { contentType: string; inline: boolean; size: number }[];
+}
+
 export interface MailApi {
   listInbox(since: Date): Promise<InboxMessage[]>;
   listSent(since: Date): Promise<SentMessage[]>;
+  /** One email with its full text and what is attached to it. */
+  getDetails(messageId: string): Promise<MailDetails>;
+  /** One Outlook conversation. Outlook can group different people under one subject: callers must filter by address. */
+  listConversation(conversationId: string): Promise<ThreadMail[]>;
+  /** The latest emails from or to one address, in any conversation. */
+  listWith(address: string): Promise<ThreadMail[]>;
   /** Reply in the thread of `messageId`; returns the sent message's (immutable) id. */
   reply(messageId: string, text: string): Promise<string>;
   /** New email (no thread to reply to). */
@@ -47,6 +73,23 @@ export class GraphError extends Error {
   constructor(message: string, readonly status: number) {
     super(message);
   }
+}
+
+const THREAD_FIELDS = "id,conversationId,subject,from,toRecipients,ccRecipients,sentDateTime,uniqueBody,isDraft";
+
+function threadMails(json: any): ThreadMail[] {
+  const address = (r: any) => String(r?.emailAddress?.address ?? "").toLowerCase();
+  return (json?.value ?? [])
+    .filter((m: any) => !m.isDraft && m.sentDateTime)
+    .map((m: any) => ({
+      id: m.id,
+      conversationId: m.conversationId ?? null,
+      subject: m.subject ?? "",
+      fromAddress: address(m.from),
+      toAddresses: [...(m.toRecipients ?? []), ...(m.ccRecipients ?? [])].map(address).filter(Boolean),
+      text: String(m.uniqueBody?.content ?? "").trim(),
+      sentAt: m.sentDateTime,
+    }));
 }
 
 export class GraphMailClient implements MailApi {
@@ -101,11 +144,19 @@ export class GraphMailClient implements MailApi {
   private async call(path: string, init: RequestInit & { prefer?: string[] } = {}): Promise<any> {
     const token = await this.accessToken();
     const prefer = ['IdType="ImmutableId"', ...(init.prefer ?? [])].join(", ");
-    const res = await this.f(`https://graph.microsoft.com/v1.0${path}`, {
-      ...init,
-      headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Prefer: prefer, ...(init.headers as Record<string, string>) },
-      signal: AbortSignal.timeout(20_000),
-    });
+    const send = () =>
+      this.f(`https://graph.microsoft.com/v1.0${path}`, {
+        ...init,
+        headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json", Prefer: prefer, ...(init.headers as Record<string, string>) },
+        signal: AbortSignal.timeout(20_000),
+      });
+    let res = await send();
+    // Outlook answers 429 above four requests at a time per mailbox. Reading again is safe; writing is never repeated.
+    if ((res.status === 429 || res.status >= 500) && (init.method ?? "GET") === "GET") {
+      const seconds = Number(res.headers.get("retry-after") ?? 1);
+      await new Promise((r) => setTimeout(r, Math.min(Number.isFinite(seconds) ? seconds : 1, 5) * 1000));
+      res = await send();
+    }
     if (res.status === 202 || res.status === 204) return null;
     const json: any = await res.json().catch(() => ({}));
     if (!res.ok) throw new GraphError(`Graph ${res.status}: ${String(json?.error?.message ?? "").slice(0, 200)}`, res.status);
@@ -147,6 +198,31 @@ export class GraphMailClient implements MailApi {
       text: String(m.uniqueBody?.content ?? "").trim(),
       sentAt: m.sentDateTime,
     }));
+  }
+
+  async getDetails(messageId: string): Promise<MailDetails> {
+    const path = `/me/messages/${encodeURIComponent(messageId)}`;
+    const m = await this.call(`${path}?${new URLSearchParams({ $select: "conversationId,body" })}`, { prefer: ['outlook.body-content-type="text"'] });
+    // Never without $select: the default response carries the files themselves.
+    const files = await this.call(`${path}/attachments?${new URLSearchParams({ $select: "contentType,isInline,size" })}`);
+    return {
+      conversationId: m?.conversationId ?? null,
+      fullText: String(m?.body?.content ?? "").trim(),
+      attachments: (files?.value ?? []).map((a: any) => ({ contentType: String(a.contentType ?? "").toLowerCase(), inline: Boolean(a.isInline), size: Number(a.size ?? 0) })),
+    };
+  }
+
+  async listConversation(conversationId: string): Promise<ThreadMail[]> {
+    // No $orderby: Graph rejects it next to this filter (InefficientFilter). Callers sort.
+    const q = new URLSearchParams({ $filter: `conversationId eq '${conversationId.replace(/'/g, "''")}'`, $top: "25", $select: THREAD_FIELDS });
+    return threadMails(await this.call(`/me/messages?${q}`, { prefer: ['outlook.body-content-type="text"'] }));
+  }
+
+  async listWith(address: string): Promise<ThreadMail[]> {
+    // The address goes into a search expression: anything but a plain address is not searched for.
+    if (!/^[\w.%+'-]+@[\w.-]+$/.test(address)) return [];
+    const q = new URLSearchParams({ $search: `"participants:${address}"`, $top: "15", $select: THREAD_FIELDS });
+    return threadMails(await this.call(`/me/messages?${q}`, { prefer: ['outlook.body-content-type="text"'] }));
   }
 
   async reply(messageId: string, text: string): Promise<string> {

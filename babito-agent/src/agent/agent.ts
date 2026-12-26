@@ -1,5 +1,6 @@
 import type { Db } from "../db/client.js";
 import { repo, type Conversation, type Customer, type MessageRow } from "../db/repo.js";
+import { isEmailHandle, type MailSituation } from "../email/channel.js";
 import type { Logger } from "../logger.js";
 import type { HandoffNotifier } from "../pipeline/handoff.js";
 import type { ShopifyService } from "../shopify/service.js";
@@ -18,6 +19,8 @@ export interface AgentDeps {
   knowledge: KnowledgeService;
   notifier: HandoffNotifier;
   tracking?: TrackingService;
+  /** Email customers: reads the mailbox around the emails being answered, so the AI also knows what BABITO sent. */
+  mailSituation?: (handle: string, pending: { id: string; contactForm: boolean }[]) => Promise<MailSituation>;
   log: Logger;
   config: { model: string; effort: "low" | "medium" | "high" | "xhigh" | "max"; maxIterations: number; historyMessages: number };
 }
@@ -33,19 +36,59 @@ export interface AgentResult {
   error?: string;
 }
 
+/** A line of history; `label` replaces the default marker in front of the text. */
+export type HistoryRow = Pick<MessageRow, "direction" | "author" | "body"> & { label?: string };
+
+const STARTS_WITH_US = "[automatic note, not from the customer: the conversation shown here starts with a message from BABITO]";
+
+const dayOf = (iso: string) => new Date(iso).toLocaleDateString("he-IL", { timeZone: "Asia/Jerusalem", day: "numeric", month: "numeric", year: "numeric" });
+
+/**
+ * Email: put the mail that is not in the stored chat (above all what BABITO sent before the customer
+ * ever wrote) in its place in the history, and add what is attached to or quoted in the pending emails.
+ * `stored` = ids already in this conversation, whatever their status: those are never added twice.
+ */
+export function withMail(rows: MessageRow[], situation: MailSituation, stored: Set<string>, pending: MessageRow[]): HistoryRow[] {
+  const time = (r: MessageRow) => new Date((r.direction === "inbound" ? r.wa_timestamp : null) ?? r.created_at).getTime();
+  const label = (m: MailSituation["mails"][number]) =>
+    `[${m.ours ? "team member wrote, email" : "customer's earlier email"} of ${dayOf(m.sentAt)}${m.subject ? `, subject: ${m.subject}` : ""}]`;
+  const mailById = new Map(situation.mails.map((m) => [m.id, m]));
+
+  const out = rows.map((r) => {
+    const mail = r.wa_message_id ? mailById.get(r.wa_message_id) : undefined;
+    const note = r.wa_message_id ? situation.notes[r.wa_message_id] : undefined;
+    const row: HistoryRow = { direction: r.direction, author: r.author, body: r.body };
+    if (mail && r.author === "human_agent") row.label = label(mail);
+    if (note) row.body = `${r.body ?? ""}\n${note}`.trim();
+    else if (r.media?.kind === "email_attachment") row.body = `${r.body ?? ""}\n[a file was attached to this email]`.trim();
+    return { at: time(r), row };
+  });
+  // Newer mail is not part of this answer: a customer email that just arrived gets its own turn.
+  const until = Math.max(...pending.map(time));
+  for (const m of situation.mails) {
+    const at = new Date(m.sentAt).getTime();
+    if (stored.has(m.id) || at >= until) continue;
+    const row: HistoryRow = { direction: m.ours ? "outbound" : "inbound", author: m.ours ? "human_agent" : "customer", body: m.text, label: label(m) };
+    const next = out.findIndex((x) => x.at > at);
+    out.splice(next < 0 ? out.length : next, 0, { at, row });
+  }
+  return out.map((x) => x.row);
+}
+
 /** Build provider-neutral history from stored messages (text only; old tool traffic is not replayed). */
-export function buildHistory(rows: MessageRow[]): ChatMessage[] {
+export function buildHistory(rows: HistoryRow[]): ChatMessage[] {
   const out: ChatMessage[] = [];
   for (const r of rows) {
     if (!r.body) continue;
     const role: ChatMessage["role"] = r.direction === "inbound" ? "user" : "assistant";
-    const text = r.author === "human_agent" ? `[team member wrote] ${r.body}` : r.body;
+    const label = r.label ?? (r.author === "human_agent" ? "[team member wrote]" : "");
+    const text = label ? `${label} ${r.body}` : r.body;
     const last = out[out.length - 1];
     if (last && last.role === role) (last.content[0] as { type: "text"; text: string }).text += `\n${text}`;
     else out.push({ role, content: [{ type: "text", text }] });
   }
-  // The API requires the first message to be from the user.
-  while (out.length && out[0]!.role !== "user") out.shift();
+  // The API requires the first message to be from the user. Our own opening message stays: the customer may be answering it.
+  if (out.length && out[0]!.role !== "user") out.unshift({ role: "user", content: [{ type: "text", text: STARTS_WITH_US }] });
   return out;
 }
 
@@ -56,11 +99,22 @@ export async function runAgent(
   const { db, llm, knowledge, log } = deps;
   const settings = await knowledge.settings();
   const clock = businessClock(settings.businessHours);
-  const [memories, historyRows, kbIndex] = await Promise.all([
+  const pendingMails = input.pending.flatMap((p) => (p.wa_message_id ? [{ id: p.wa_message_id, contactForm: p.media?.kind === "contact_form" }] : []));
+  const [memories, historyRows, kbIndex, mail] = await Promise.all([
     repo.getMemories(db, input.customer.id),
     repo.recentMessages(db, input.conversation.id, deps.config.historyMessages),
     knowledge.index(),
+    deps.mailSituation && isEmailHandle(input.customer.wa_id) ? deps.mailSituation(input.customer.wa_id, pendingMails) : null,
   ]);
+  let history: HistoryRow[] = historyRows;
+  if (mail) {
+    const stored = await repo.storedMessageIds(db, input.conversation.id, mail.mails.map((m) => m.id));
+    history = withMail(historyRows, mail, stored, input.pending);
+    log.info(
+      { event: "mail_situation", conversationId: input.conversation.id, ours: mail.mails.filter((m) => m.ours).length, theirs: mail.mails.filter((m) => !m.ours).length, added: history.length - historyRows.length, notes: Object.keys(mail.notes).length, incomplete: mail.incomplete },
+      "mailbox read before answering",
+    );
+  }
 
   const systemStatic = `${CORE_RULES}\n\n${businessLayer({
     personaNotes: settings.personaNotes,
@@ -83,7 +137,7 @@ export async function runAgent(
     state: { handedOff: false },
   };
 
-  const messages = buildHistory(historyRows);
+  const messages = buildHistory(history);
   if (messages.length === 0 || messages[messages.length - 1]!.role !== "user") {
     // Should not happen (pending inbound messages are part of history), but stay safe.
     const text = input.pending.map((p) => p.body).filter(Boolean).join("\n");
@@ -111,6 +165,7 @@ export async function runAgent(
           memories,
           conversation: { ...input.conversation, context: ctx.context },
           replyLanguage: input.replyLanguage,
+          mailIncomplete: mail?.incomplete ?? false,
         }),
         tools: TOOL_SPECS,
         messages,

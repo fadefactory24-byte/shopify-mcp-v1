@@ -50,9 +50,12 @@ export interface MessageRow {
   wa_message_id: string | null;
   type: string;
   body: string | null;
+  media?: { kind?: string } | null;
   status: string;
   attempts: number;
   error: string | null;
+  /** When the channel says the customer sent it (inbound only). */
+  wa_timestamp?: string | null;
   created_at: string;
 }
 
@@ -361,6 +364,16 @@ export const repo = {
       [conversationId, limit],
     );
     return rows;
+  },
+
+  /** Which of these channel message ids are already stored in this conversation, in any status. */
+  async storedMessageIds(db: Db, conversationId: string, ids: string[]): Promise<Set<string>> {
+    if (ids.length === 0) return new Set();
+    const { rows } = await db.query<{ wa_message_id: string }>(
+      `select wa_message_id from messages where conversation_id = $1 and wa_message_id = any($2::text[])`,
+      [conversationId, ids],
+    );
+    return new Set(rows.map((r) => r.wa_message_id));
   },
 
   async countInboundSince(db: Db, customerId: string, minutes: number): Promise<number> {

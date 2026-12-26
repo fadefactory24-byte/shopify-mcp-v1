@@ -112,6 +112,7 @@ export function buildServices(
       knowledge,
       notifier,
       tracking,
+      mailSituation: email ? (handle, pending) => email.situation(handle, pending) : undefined,
       log,
       whatsapp: sender,
       config: { model: cfg.AI_MODEL_MAIN, effort: cfg.AI_MODEL_MAIN_EFFORT, maxIterations: cfg.AI_MAX_TOOL_ITERATIONS, historyMessages: cfg.AI_HISTORY_MESSAGES },
