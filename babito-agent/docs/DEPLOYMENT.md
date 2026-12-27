@@ -124,7 +124,7 @@ Handoffs (customer needs a human, product problem, etc.) alert staff over WhatsA
    (A variable can't be the very first or very last thing in the body — keep static text before `{{1}}` and after `{{3}}`.) Fill in an example value for each variable, then submit for review (usually approved within minutes to a few hours).
 3. Once approved, set `STAFF_HANDOFF_TEMPLATE` to the template's name (e.g. `babito_staff_handoff`) and `STAFF_HANDOFF_TEMPLATE_LANG` to its language code (`en` for plain "English"); add the staff phone number(s) to `STAFF_WHATSAPP_NUMBERS` (comma-separated, international format e.g. `972501234567`, no `+`). Deploy.
 
-While the template is pending approval (or `STAFF_HANDOFF_TEMPLATE`/`STAFF_WHATSAPP_NUMBERS` aren't set), handoffs have no email fallback — they only reach staff via the admin dashboard (and the webhook, if `STAFF_NOTIFY_WEBHOOK_URL` is configured) until the template is live.
+Without `STAFF_WHATSAPP_NUMBERS`, handoffs only show in the admin dashboard. With numbers set, an alert that WhatsApp rejects for all of them, or reports as not delivered (template missing or pending, no payment method, outside the 24h window), goes to `STAFF_NOTIFY_EMAIL` instead. Templates belong to one WhatsApp account: after moving the bot to another account, create the template there too.
 
 ## 5e. Lessons for the bot
 

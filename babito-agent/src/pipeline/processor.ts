@@ -120,7 +120,9 @@ export class MessageProcessor {
   async applyStatuses(statuses: StatusUpdate[]) {
     for (const s of statuses) {
       await repo.applyStatusUpdate(this.db, s.waMessageId, s.status, s.error);
-      if (s.status === "failed") this.log.warn({ event: "delivery_failed", waMessageId: s.waMessageId, error: s.error }, "WhatsApp delivery failed");
+      if (s.status !== "failed") continue;
+      this.log.warn({ event: "delivery_failed", waMessageId: s.waMessageId, error: s.error }, "WhatsApp delivery failed");
+      await this.deps.notifier.deliveryFailed?.(s.waMessageId);
     }
   }
 

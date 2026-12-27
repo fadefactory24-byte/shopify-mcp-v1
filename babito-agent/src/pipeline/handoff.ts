@@ -40,6 +40,8 @@ export interface HandoffNotifier {
   notify(n: HandoffNotice): Promise<void>;
   /** A customer wrote while the chat is with staff (throttled per conversation by the notifier). */
   customerWaiting?(n: WaitingNotice): Promise<void>;
+  /** WhatsApp reported that a message did not arrive: if it was a handoff alert, staff get it by email. */
+  deliveryFailed?(waMessageId: string): Promise<void>;
   /** Operational problem staff should know about (throttled per kind by the notifier). */
   systemAlert?(kind: string, message: string): Promise<void>;
 }
@@ -53,8 +55,8 @@ const WAITING_EVERY_MS = 30 * 60_000;
 const ALERT_EVERY_MS = 60 * 60_000;
 
 /**
- * Notifies staff of a handoff via WhatsApp messages to staff numbers (the only channel for
- * handoff alerts — no email leg) and/or a generic webhook (point it at n8n / Slack / Make).
+ * Notifies staff of a handoff via WhatsApp messages to staff numbers (an email goes out only when
+ * no WhatsApp alert was accepted) and/or a generic webhook (point it at n8n / Slack / Make).
  * Plain-text staff WhatsApp delivery only works if the staff member messaged the business
  * number in the last 24h (Meta rule); when an approved message template is configured
  * (handoffTemplate), that's used instead so delivery doesn't depend on the 24h window.
@@ -63,6 +65,8 @@ const ALERT_EVERY_MS = 60 * 60_000;
 export class StaffNotifier implements HandoffNotifier {
   private lastWaiting = new Map<string, number>();
   private lastAlert = new Map<string, number>();
+  /** Handoff alerts WhatsApp accepted, by message id: Meta reports a refused delivery (e.g. no payment method) only seconds later. */
+  private accepted = new Map<string, { subject: string; body: string }>();
 
   constructor(
     private readonly opts: {
@@ -173,7 +177,6 @@ export class StaffNotifier implements HandoffNotifier {
       (this.opts.adminBaseUrl ? `\n${this.opts.adminBaseUrl}/admin/conversations/${n.conversationId}` : "");
 
     const tasks: Promise<unknown>[] = [];
-    // Handoff alerts go out over WhatsApp only (see StaffNotifier class doc) — no email leg here.
     if (this.opts.webhookUrl) {
       tasks.push(
         fetch(this.opts.webhookUrl, {
@@ -188,6 +191,7 @@ export class StaffNotifier implements HandoffNotifier {
     }
     if (this.opts.flagEmail && isEmailHandle(n.customerWaId)) tasks.push(this.opts.flagEmail(n.customerWaId));
     const template = this.opts.handoffTemplate;
+    const alerts: Promise<{ waMessageId: string }>[] = [];
     if (template && this.opts.whatsapp.sendTemplate) {
       // Template params can't contain newlines or be empty (WhatsApp rejects both).
       const oneLine = (s: string) => s.replace(/\s+/g, " ").trim().slice(0, 300) || "-";
@@ -196,13 +200,26 @@ export class StaffNotifier implements HandoffNotifier {
       const summary = oneLine(n.summary ?? "(no summary)");
       const sendTemplate = this.opts.whatsapp.sendTemplate;
       for (const num of this.opts.staffNumbers) {
-        tasks.push(sendTemplate.call(this.opts.whatsapp, num, template.name, template.language, [customer, reason, summary]).then((r) => this.remember(r, num, n.conversationId)));
+        alerts.push(sendTemplate.call(this.opts.whatsapp, num, template.name, template.language, [customer, reason, summary]).then((r) => this.remember(r, num, n.conversationId)));
       }
     } else {
-      for (const num of this.opts.staffNumbers) tasks.push(this.opts.whatsapp.sendText(num, text).then((r) => this.remember(r, num, n.conversationId)));
+      for (const num of this.opts.staffNumbers) alerts.push(this.opts.whatsapp.sendText(num, text).then((r) => this.remember(r, num, n.conversationId)));
     }
-    const results = await Promise.allSettled(tasks);
-    for (const r of results) if (r.status === "rejected") this.opts.log.warn({ err: String(r.reason), handoffId: n.handoffId }, "staff notification failed");
+    const [others, sent] = await Promise.all([Promise.allSettled(tasks), Promise.allSettled(alerts)]);
+    for (const r of [...others, ...sent]) if (r.status === "rejected") this.opts.log.warn({ event: "staff_notification_failed", err: String(r.reason), handoffId: n.handoffId }, "staff notification failed");
+    // WhatsApp is the normal way; an alert that reached nobody there (template missing, number changed) must not get lost.
+    const mail = { subject: `[BABITO] Customer needs staff: ${`${n.customerName ?? ""} ${displayHandle(n.customerWaId)}`.trim()}`, body: `${text}\n\n${replyWhere(n.customerWaId)}` };
+    const ids = sent.flatMap((r) => (r.status === "fulfilled" ? [r.value.waMessageId] : []));
+    if (this.opts.staffNumbers.length && !ids.length) return this.sendEmail(mail.subject, mail.body);
+    for (const id of ids) this.accepted.set(id, mail);
+    while (this.accepted.size > 200) this.accepted.delete(this.accepted.keys().next().value!);
+  }
+
+  async deliveryFailed(waMessageId: string) {
+    const mail = this.accepted.get(waMessageId);
+    if (!mail) return;
+    for (const [id, m] of this.accepted) if (m === mail) this.accepted.delete(id); // one email per handoff
+    await this.sendEmail(mail.subject, mail.body);
   }
 }
 

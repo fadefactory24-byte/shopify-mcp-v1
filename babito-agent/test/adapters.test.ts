@@ -4,6 +4,7 @@ import { ShopifyError, ShopifyGraphQLClient } from "../src/shopify/client.js";
 import { LiveShopifyService } from "../src/shopify/service.js";
 import { SeventeenTrack } from "../src/tracking/tracking.js";
 import { SocialApiError, SocialSender } from "../src/social/client.js";
+import { StaffNotifier } from "../src/pipeline/handoff.js";
 import { isPermanentSendError, WhatsAppApiError, WhatsAppCloudClient } from "../src/whatsapp/client.js";
 
 type Call = { url: string; init: RequestInit };
@@ -246,5 +247,42 @@ describe("GroqTranscriber", () => {
     const fetchImpl = (async () => new Response("rate limited", { status: 429 })) as unknown as typeof fetch;
     const t = new GroqTranscriber({ apiKey: "k", model: "whisper-large-v3", fetchImpl });
     await expect(t.transcribe(new ArrayBuffer(1), "audio/ogg")).rejects.toThrow("429");
+  });
+});
+
+describe("handoff alerts never get lost", () => {
+  const notice = { handoffId: "h1", conversationId: "c1", customerWaId: "email:dana@example.com", customerName: "Dana", reason: "complaint", priority: "high", summary: "broken wheel" } as const;
+  const log = { info() {}, warn() {}, error() {} } as any;
+  const setup = (sendTemplate: () => Promise<{ waMessageId: string }>) => {
+    const mails: { subject: string; text: string }[] = [];
+    const n = new StaffNotifier({
+      webhookUrl: "",
+      staffNumbers: ["972500000001", "972500000002"],
+      whatsapp: { sendText: async () => ({ waMessageId: "x" }), sendTemplate } as any,
+      email: { send: async (subject, text) => void mails.push({ subject, text }) },
+      handoffTemplate: { name: "t", language: "en" },
+      log,
+    });
+    return { n, mails };
+  };
+
+  it("WhatsApp refuses the alert (no such template on this account): it goes out by email", async () => {
+    const { n, mails } = setup(async () => Promise.reject(new WhatsAppApiError("template does not exist", 404, 132001)));
+    await n.notify(notice);
+    expect(mails).toHaveLength(1);
+    expect(mails[0]!.subject).toContain("Dana");
+    expect(mails[0]!.text).toContain("broken wheel");
+  });
+
+  it("accepted alerts send no email, unless Meta reports later that they did not arrive (one email per handoff)", async () => {
+    let i = 0;
+    const { n, mails } = setup(async () => ({ waMessageId: `wamid.${++i}` }));
+    await n.notify(notice);
+    expect(mails).toHaveLength(0);
+    await n.deliveryFailed("wamid.other");
+    expect(mails).toHaveLength(0);
+    await n.deliveryFailed("wamid.1");
+    await n.deliveryFailed("wamid.2");
+    expect(mails).toHaveLength(1);
   });
 });
