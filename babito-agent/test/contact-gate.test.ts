@@ -34,6 +34,15 @@ describe("verdict parsing", () => {
     expect(describeNumber("970599000000")).toBe("foreign number, starts with +970");
     expect(describeNumber("psid:1")).toContain("social");
   });
+  it("another shop answering the owner as its buyer: the model is told about the case and sees who asked first", async () => {
+    const llm = new ScriptedLLM([say("not_customer")]);
+    const history = [{ id: "0", direction: "outbound" as const, body: "Hello! Can I get more info on this?" }];
+    const input = { handle: "970599000000", profileName: "Some Shop", hasOrders: false, history, pending: [{ id: "1", type: "text", body: "ايش حابب" }] };
+    expect(await classifyContact(llm, "m", input)).toBe("not_customer");
+    const req = llm.requests[0]!;
+    expect(JSON.stringify(req.systemStatic)).toContain("another shop or trader that sells to the owner");
+    expect((req.messages[0]!.content[0] as { text: string }).text).toContain("US: Hello! Can I get more info on this?");
+  });
   it("a refusal or a cut-off answer is doubt", async () => {
     const input = { handle: AGENCY, profileName: null, hasOrders: null, history: [], pending: [{ id: "1", type: "text", body: "x" }] };
     expect(await classifyContact(new ScriptedLLM([refuse]), "m", input)).toBe("unsure");
