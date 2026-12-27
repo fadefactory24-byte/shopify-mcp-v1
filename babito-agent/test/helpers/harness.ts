@@ -1,6 +1,6 @@
 import pino from "pino";
 import { createApp } from "../../src/app.js";
-import { loadConfig } from "../../src/config.js";
+import { loadConfig, parseTestNumbers } from "../../src/config.js";
 import { buildServices } from "../../src/services.js";
 import { FakeMail, FakeNotifier, FakeShopify, FakeTracking, FakeWhatsApp, ScriptedLLM, sign } from "./fakes.js";
 import { createTestDb } from "./pglite.js";
@@ -56,6 +56,7 @@ export async function createHarness(envOverrides: Record<string, string> = {}) {
       verifyToken: cfg.WHATSAPP_VERIFY_TOKEN,
       appSecret: cfg.WHATSAPP_APP_SECRET,
       phoneNumberId: cfg.WHATSAPP_PHONE_NUMBER_ID,
+      whatsappTestNumbers: parseTestNumbers(cfg.WHATSAPP_TEST_NUMBERS),
       adminPassword: cfg.ADMIN_PASSWORD,
       cronSecret: cfg.CRON_SECRET,
       production: false,

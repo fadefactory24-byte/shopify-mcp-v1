@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { classifyContact, describeNumber, parseVerdict } from "../src/agent/contact-gate.js";
+import { parseTestNumbers } from "../src/config.js";
 import { callTool, CUSTOMER_PHONE, mediaWebhook, refuse, say, ScriptedLLM, textWebhook } from "./helpers/fakes.js";
 import { createHarness, type Harness } from "./helpers/harness.js";
 
@@ -151,5 +152,33 @@ describe("shared number: the bot answers customers only (ANSWER_CUSTOMERS_ONLY)"
     await h.processor.drain();
     expect(h.llm.requests).toHaveLength(3);
     expect(h.whatsapp.sent.at(-1)!.body).toBe("בודקים.");
+  });
+});
+
+describe("WhatsApp test mode (WHATSAPP_TEST_NUMBERS)", () => {
+  it("empty means live; a value without digits lets nobody in", () => {
+    expect(parseTestNumbers(" ")).toBeNull();
+    expect(parseTestNumbers("+972 50-123-4567, 970599000000")).toEqual(["972501234567", "970599000000"]);
+    expect(parseTestNumbers("none")).toEqual([]);
+  });
+
+  it("only the test number reaches the bot; a real customer's chat and the owner's own replies leave no trace", async () => {
+    h.processor.stopTimers();
+    await h.db.close();
+    await start({ WHATSAPP_TEST_NUMBERS: `+${CUSTOMER_PHONE}` });
+    await h.customerSays(textWebhook("972520000009", "כמה עולה המנשא?", { id: "wamid.real1" }));
+    await h.post(echo("972520000009", "היי, 299"));
+    expect(h.llm.requests).toHaveLength(0);
+    expect(h.whatsapp.sent).toHaveLength(0);
+    expect(h.whatsapp.reads).toHaveLength(0);
+    expect(h.notifier.waiting).toHaveLength(0);
+    expect(await h.q("select id from messages")).toHaveLength(0);
+    expect(await h.q("select id from customers")).toHaveLength(0);
+
+    h.llm.push(say("customer"), say("שלום!"));
+    await h.customerSays(textWebhook(CUSTOMER_PHONE, "כמה עולה המנשא?", { id: "wamid.test1" }));
+    expect(h.whatsapp.sent.map((m) => m.body)).toEqual(["שלום!"]);
+    await h.post(echo(CUSTOMER_PHONE, "אני עונה"));
+    expect((await h.q("select mode from conversations"))[0].mode).toBe("human");
   });
 });

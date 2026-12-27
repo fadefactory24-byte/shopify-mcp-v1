@@ -29,6 +29,8 @@ export interface AppDeps {
     verifyToken: string;
     appSecret: string;
     phoneNumberId: string;
+    /** WhatsApp test mode: only these numbers reach the bot (null/undefined = live). See WHATSAPP_TEST_NUMBERS. */
+    whatsappTestNumbers?: string[] | null;
     adminPassword: string;
     cronSecret: string;
     production: boolean;
@@ -142,6 +144,16 @@ export function createApp(deps: AppDeps) {
       for (const m of parsed.messages) {
         if (!(await deps.relay.accept(m))) customerMessages.push(m);
       }
+    }
+
+    // Test mode on the shared number: real customers must not notice that a bot is being tried out.
+    const testNumbers = deps.config.whatsappTestNumbers;
+    if (testNumbers) {
+      const before = customerMessages.length + parsed.echoes.length;
+      customerMessages = customerMessages.filter((m) => testNumbers.includes(m.from));
+      parsed.echoes = parsed.echoes.filter((e) => testNumbers.includes(e.to));
+      const dropped = before - customerMessages.length - parsed.echoes.length;
+      if (dropped) log.info({ event: "whatsapp_test_mode_dropped", count: dropped }, "test mode: message from a number that is not on the test list left alone");
     }
 
     // Persist synchronously (durable before we ack), process asynchronously.

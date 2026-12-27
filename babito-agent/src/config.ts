@@ -48,6 +48,11 @@ const ConfigSchema = z.object({
    * private contacts get no reply, acknowledgment or read receipt; when in doubt the bot stays quiet and staff get an alert.
    */
   ANSWER_CUSTOMERS_ONLY: bool(true),
+  /**
+   * WhatsApp test mode: when set, only these numbers (comma-separated, international) reach the bot. Everyone
+   * else's messages are dropped unread and unstored; they stay on the phone. A value without digits ("none") drops all. Empty = live.
+   */
+  WHATSAPP_TEST_NUMBERS: z.string().optional().default(""),
   /** Only for /admin/whatsapp-connect (Embedded Signup for a WhatsApp Business app number). */
   META_APP_ID: z.string().optional().default(""),
   WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID: z.string().optional().default(""),
@@ -156,6 +161,7 @@ export function redactedConfigSummary(cfg: Config) {
     shopifyApiVersion: cfg.SHOPIFY_API_VERSION,
     whatsappGraphVersion: cfg.WHATSAPP_GRAPH_VERSION,
     signatureCheck: Boolean(cfg.WHATSAPP_APP_SECRET),
+    whatsappTestMode: parseTestNumbers(cfg.WHATSAPP_TEST_NUMBERS) !== null,
     llm: { provider: cfg.LLM_PROVIDER, main: cfg.AI_MODEL_MAIN, effort: cfg.AI_MODEL_MAIN_EFFORT, fast: cfg.AI_MODEL_FAST },
     staffWebhook: Boolean(cfg.STAFF_NOTIFY_WEBHOOK_URL),
     staffEmail: Boolean(cfg.MS_CLIENT_ID && cfg.STAFF_NOTIFY_EMAIL),
@@ -171,4 +177,10 @@ export function publicBaseUrl(cfg: Config): string {
   if (cfg.PUBLIC_BASE_URL) return cfg.PUBLIC_BASE_URL.replace(/\/$/, "");
   const railway = process.env.RAILWAY_PUBLIC_DOMAIN;
   return railway ? `https://${railway}` : "";
+}
+
+/** null = live (no test mode); otherwise the only numbers the WhatsApp bot may see, digits only. */
+export function parseTestNumbers(raw: string): string[] | null {
+  if (!raw.trim()) return null;
+  return raw.split(",").map((n) => n.replace(/\D/g, "")).filter(Boolean);
 }

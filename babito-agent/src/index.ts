@@ -1,7 +1,7 @@
 import { serve } from "@hono/node-server";
 import { createApp } from "./app.js";
 import { runMaintenance } from "./maintenance.js";
-import { loadConfig, redactedConfigSummary } from "./config.js";
+import { loadConfig, parseTestNumbers, redactedConfigSummary } from "./config.js";
 import { createPgDb } from "./db/client.js";
 import { logger } from "./logger.js";
 import { StaffNotifier } from "./pipeline/handoff.js";
@@ -25,6 +25,7 @@ const app = createApp({
     verifyToken: cfg.WHATSAPP_VERIFY_TOKEN,
     appSecret: cfg.WHATSAPP_APP_SECRET,
     phoneNumberId: cfg.WHATSAPP_PHONE_NUMBER_ID,
+    whatsappTestNumbers: parseTestNumbers(cfg.WHATSAPP_TEST_NUMBERS),
     adminPassword: cfg.ADMIN_PASSWORD,
     cronSecret: cfg.CRON_SECRET,
     production: cfg.NODE_ENV === "production",
