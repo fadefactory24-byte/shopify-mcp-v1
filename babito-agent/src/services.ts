@@ -125,6 +125,7 @@ export function buildServices(
       maxAttempts: cfg.MAX_PROCESS_ATTEMPTS,
       typingIndicator: cfg.WHATSAPP_TYPING_INDICATOR,
       replyOnlyInHours: cfg.REPLY_ONLY_IN_BUSINESS_HOURS,
+      customersOnly: cfg.ANSWER_CUSTOMERS_ONLY,
       emailReplyCooldownMinutes: cfg.EMAIL_REPLY_COOLDOWN_MINUTES,
       logBodies: cfg.LOG_MESSAGE_BODIES,
       fastModel: cfg.AI_MODEL_FAST,

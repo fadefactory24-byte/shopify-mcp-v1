@@ -10,7 +10,11 @@ export interface Customer {
   is_blocked: boolean;
 }
 
+export type ContactVerdict = "customer" | "not_customer" | "unsure";
+
 export interface ConversationContext {
+  /** Who is writing on the shared business number (agent/contact-gate.ts), and the newest message that was judged. */
+  contact_gate?: { verdict: ContactVerdict; for: string; at: string };
   /** Products discussed recently, newest first. Lets "بكم؟" resolve without re-asking. */
   recent_products?: { id: string; title: string }[];
   /** Order names this conversation proved ownership of (phone/email match). */
@@ -207,6 +211,14 @@ export const repo = {
 
   async updateConversationContext(db: Db, id: string, context: ConversationContext) {
     await db.query(`update conversations set context = $2::jsonb where id = $1`, [id, JSON.stringify(context)]);
+  },
+
+  /** Merges one key, so a concurrent change to the rest of the context is kept. */
+  async setContactGate(db: Db, id: string, gate: NonNullable<ConversationContext["contact_gate"]>) {
+    await db.query(`update conversations set context = coalesce(context, '{}'::jsonb) || jsonb_build_object('contact_gate', $2::jsonb) where id = $1`, [
+      id,
+      JSON.stringify(gate),
+    ]);
   },
 
   /**

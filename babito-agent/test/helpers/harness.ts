@@ -21,6 +21,7 @@ export async function createHarness(envOverrides: Record<string, string> = {}) {
     DEBOUNCE_MS: "30",
     EMAIL_REPLY_DELAY_SECONDS: "0",
     EMAIL_REPLY_COOLDOWN_MINUTES: "0",
+    ANSWER_CUSTOMERS_ONLY: "false", // the gate costs one LLM call per batch; its own tests turn it on
     ADMIN_PASSWORD: "admin-password-123",
     CRON_SECRET: "cron-secret",
     SOCIAL_CHANNEL_ENABLED: "true",

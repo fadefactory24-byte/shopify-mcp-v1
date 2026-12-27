@@ -43,6 +43,11 @@ const ConfigSchema = z.object({
    * wait longer than 20h are answered at once (their 24h reply window would close). Emergencies are never held.
    */
   REPLY_ONLY_IN_BUSINESS_HOURS: bool(false),
+  /**
+   * WhatsApp/Messenger/Instagram: answer only contacts who clearly write as shoppers. Suppliers, agencies and
+   * private contacts get no reply, acknowledgment or read receipt; when in doubt the bot stays quiet and staff get an alert.
+   */
+  ANSWER_CUSTOMERS_ONLY: bool(true),
   /** Only for /admin/whatsapp-connect (Embedded Signup for a WhatsApp Business app number). */
   META_APP_ID: z.string().optional().default(""),
   WHATSAPP_EMBEDDED_SIGNUP_CONFIG_ID: z.string().optional().default(""),

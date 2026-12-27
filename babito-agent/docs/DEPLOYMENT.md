@@ -68,6 +68,8 @@ Staff keep answering from the phone app; the bot answers too and goes quiet in a
 
 If the number also carries non-customer chats (suppliers, personal contacts), add those numbers at `/admin/blocked` **before** connecting — the AI never replies to a number on that list (their messages still arrive and show up in `/admin` for staff to answer normally). A number can also be added from its conversation page after the fact ("Ignore this contact").
 
+On top of that list, `ANSWER_CUSTOMERS_ONLY` (default `true`) makes the bot check who is writing before it does anything on WhatsApp/Messenger/Instagram (`src/agent/contact-gate.ts`). Only a contact who clearly writes as a shopper gets a reply, an after-hours acknowledgment or a read receipt. Suppliers, agencies and private chats are left alone (message status `not_a_customer`); in doubt (e.g. only "hi") the bot stays quiet and staff get an alert (`unsure_if_customer`). It costs one extra model call per batch of messages. Known suppliers still belong on the ignore list: that never depends on a judgement.
+
 1. Meta app → Facebook Login for Business → Configurations → **Create from template** → "WhatsApp Embedded Signup configuration with 60-day token". Copy its configuration id.
 2. Facebook Login for Business → Settings: *Login with the JavaScript SDK* = Yes, *Allowed domains for the JavaScript SDK* = `https://<your-domain>/`. App settings → Basic → *App domains* = `<your-domain>`.
 3. Webhooks (Whatsapp Business Account): also subscribe `smb_message_echoes` and `account_update`.

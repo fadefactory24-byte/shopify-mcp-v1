@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { runAgent, type AgentDeps } from "../agent/agent.js";
 import { isExplicitHumanRequest } from "../agent/guardrails.js";
+import { classifyContact } from "../agent/contact-gate.js";
 import { maybeSummarize } from "../agent/memory.js";
 import type { Db } from "../db/client.js";
-import { repo, type Conversation, type Customer, type MessageRow } from "../db/repo.js";
+import { repo, type ContactVerdict, type Conversation, type Customer, type MessageRow } from "../db/repo.js";
 import { maskPhone, type Logger } from "../logger.js";
 import { detectLanguage, toWhatsAppText, truncate } from "../util/text.js";
 import { isPermanentSendError, type WhatsAppSender } from "../whatsapp/client.js";
@@ -22,6 +23,8 @@ export interface ProcessorConfig {
   typingIndicator: boolean;
   /** Hold customer messages that arrive outside business hours until the store opens (see config). */
   replyOnlyInHours?: boolean;
+  /** Chat channels: stay quiet unless the contact clearly writes as a shopper (see agent/contact-gate.ts). */
+  customersOnly?: boolean;
   /** Email: after an AI answer, a new email inside this window goes to staff, never a second AI answer (0/undefined = off). */
   emailReplyCooldownMinutes?: number;
   logBodies: boolean;
@@ -106,7 +109,8 @@ export class MessageProcessor {
         "inbound message stored",
       );
       // Read receipt only: "typing…" is shown once the AI actually starts on the batch (handleBatch).
-      if (m.type !== "reaction") {
+      // With the contact gate on, only messages the bot takes on are marked read: a supplier's or friend's chat must stay unread on the phone.
+      if (m.type !== "reaction" && !this.gated(m.from)) {
         this.deps.whatsapp.markRead(m.waMessageId, false).catch((err) => this.log.debug({ err: String(err) }, "markRead failed"));
       }
     }
@@ -143,6 +147,54 @@ export class MessageProcessor {
         await repo.touchConversation(tx, conv.id, "outbound");
       });
     }
+  }
+
+  // --------------------------------------------------------------- contact gate
+
+  private gated(handle: string): boolean {
+    return Boolean(this.cfg.customersOnly) && !isEmailHandle(handle);
+  }
+
+  /**
+   * Is this contact a shopper? Judged once per newest message (the verdict is kept on the conversation).
+   * A contact already recognised as a customer stays one through an unclear message ("ok", a photo);
+   * only a clear "not a customer" ends it. A failed check counts as doubt, except in an emergency.
+   */
+  private async contactVerdict(conv: Conversation, customer: Customer, pending: Pick<MessageRow, "id" | "type" | "body">[]): Promise<ContactVerdict> {
+    if (!this.gated(customer.wa_id)) return "customer";
+    const newest = pending.at(-1)!.id;
+    const previous = conv.context.contact_gate;
+    if (previous?.for === newest) return previous.verdict;
+    const known = previous?.verdict === "customer";
+    const emergency = pending.some((p) => p.body && MessageProcessor.EMERGENCY.test(p.body));
+    const doubt: ContactVerdict = known || emergency ? "customer" : "unsure";
+    if ((await repo.countInboundSince(this.db, customer.id, 10)) > this.cfg.rateLimitPer10Min) return doubt;
+
+    let verdict: ContactVerdict;
+    try {
+      const [history, orders] = await Promise.all([
+        repo.recentMessages(this.db, conv.id, this.deps.config.historyMessages),
+        /^\d+$/.test(customer.wa_id)
+          ? this.deps.shopify.findOrdersByPhone(customer.wa_id).then((r) => Boolean(r?.orders.length)).catch(() => null)
+          : null,
+      ]);
+      verdict = await classifyContact(this.deps.llm, this.deps.config.model, {
+        handle: customer.wa_id,
+        profileName: customer.display_name,
+        hasOrders: orders,
+        history,
+        pending,
+      });
+    } catch (err) {
+      this.log.error({ event: "contact_gate_failed", conversationId: conv.id, err: String(err) }, "could not check who is writing");
+      return doubt; // not stored: the next look checks again
+    }
+    if (verdict === "unsure") verdict = doubt;
+    const gate = { verdict, for: newest, at: new Date().toISOString() };
+    await repo.setContactGate(this.db, conv.id, gate);
+    conv.context = { ...conv.context, contact_gate: gate }; // the agent run writes the whole context back
+    this.log.info({ event: "contact_gate", conversationId: conv.id, verdict }, "contact checked");
+    return verdict;
   }
 
   // ------------------------------------------------------------------- schedule
@@ -220,8 +272,8 @@ export class MessageProcessor {
     const settings = await this.deps.knowledge.settings();
     if (!settings.botEnabled || !settings.businessHours) return false;
     if (businessClock(settings.businessHours).staffAvailableNow) return false;
-    const { rows } = await this.db.query<{ id: string; body: string | null; created_at: string }>(
-      `select id, body, created_at from messages where conversation_id = $1 and direction = 'inbound' and status = 'received' order by created_at asc`,
+    const { rows } = await this.db.query<{ id: string; type: string; body: string | null; created_at: string }>(
+      `select id, type, body, created_at from messages where conversation_id = $1 and direction = 'inbound' and status = 'received' order by created_at asc`,
       [conversationId],
     );
     if (rows.length === 0) return false;
@@ -231,6 +283,8 @@ export class MessageProcessor {
       const oldest = new Date(rows[0]!.created_at).getTime();
       if (!opens || opens.getTime() - oldest > 20 * 3600_000) return false; // would outlast the 24h reply window
     }
+    // Not a customer: no acknowledgment. The batch goes on and is put aside quietly (same stored verdict).
+    if ((await this.contactVerdict(conv, customer, rows)) !== "customer") return false;
     if (await repo.claimAfterHoursAck(this.db, conversationId, rows[0]!.id)) {
       const lang = detectLanguage(rows.map((r) => r.body ?? "").join("\n")) ?? conv.language ?? customer.preferred_language ?? "he";
       await this.sendReply(conv, customer, MessageProcessor.AFTER_HOURS_ACK[lang] ?? MessageProcessor.AFTER_HOURS_ACK.he!, null, "system");
@@ -290,6 +344,20 @@ export class MessageProcessor {
     const customer = (await repo.getCustomer(this.db, conv.customer_id))!;
     const settings = await this.deps.knowledge.settings();
 
+    // Contacts on the ignore list: no answer and no alert, whoever owns the chat.
+    if (customer.is_blocked) {
+      await repo.setInboundStatus(this.db, ids, "skipped");
+      return;
+    }
+    const onlyReactions = pending.every((p) => p.type === "reaction");
+    const quiet = conv.mode === "paused" || !settings.botEnabled;
+    const verdict = onlyReactions || quiet ? "customer" : await this.contactVerdict(conv, customer, pending);
+    if (verdict === "not_customer") {
+      await repo.setInboundStatus(this.db, ids, "skipped", "not_a_customer");
+      this.log.info({ event: "skipped_not_customer", conversationId }, "not a customer; AI not replying");
+      return;
+    }
+
     // Human mode: AI stays silent unless staff have been inactive long enough.
     if (conv.mode === "human") {
       const last = new Date(conv.human_last_activity_at ?? conv.human_since ?? 0).getTime();
@@ -306,9 +374,21 @@ export class MessageProcessor {
       conv = { ...conv, mode: "ai" };
       this.log.info({ event: "human_mode_expired", conversationId }, "human mode timed out; AI resumed");
     }
-    if (conv.mode === "paused" || customer.is_blocked || !settings.botEnabled) {
+    if (quiet) {
       await repo.setInboundStatus(this.db, ids, "skipped");
       return;
+    }
+    if (verdict === "unsure") {
+      await repo.setInboundStatus(this.db, ids, "skipped", "unsure_if_customer");
+      this.log.info({ event: "skipped_unsure_contact", conversationId }, "not sure this is a customer; AI not replying, staff alerted");
+      void this.deps.notifier
+        .customerWaiting?.({ conversationId, customerWaId: customer.wa_id, customerName: customer.display_name, text: pending.map((p) => p.body).filter(Boolean).join("\n") || null, unsure: true })
+        .catch(() => {});
+      return;
+    }
+    const newestWaId = pending.filter((p) => p.wa_message_id && p.type !== "reaction").at(-1)?.wa_message_id;
+    if (newestWaId && this.gated(customer.wa_id)) {
+      this.deps.whatsapp.markRead(newestWaId, false).catch((err) => this.log.debug({ err: String(err) }, "markRead failed"));
     }
 
     // One answer per issue: the bot already replied to this email conversation a moment ago, so a new
@@ -351,7 +431,6 @@ export class MessageProcessor {
     // (damaged item, payment screenshot) that staff can open in the dashboard, so ask what it's about;
     // voice notes and stickers get the "please write" reply.
     if (texts.length === 0) {
-      const onlyReactions = pending.every((p) => p.type === "reaction");
       await repo.setInboundStatus(this.db, ids, onlyReactions ? "skipped" : "processed");
       if (!onlyReactions) {
         const file = pending.some((p) => ["image", "video", "document"].includes(p.type));
@@ -506,8 +585,13 @@ export class MessageProcessor {
       const settings = await this.deps.knowledge.settings();
       // Staff already own the chat, or the bot must stay quiet.
       if (!conv || !customer || conv.mode !== "ai" || customer.is_blocked || !settings.botEnabled) return;
-      const lang = conv.language ?? customer.preferred_language ?? "he";
-      await this.sendReply(conv, customer, settings.handoffExpectation[lang] ?? settings.handoffExpectation.he!, null, "system");
+      // Never write to someone who was not recognised as a customer; staff still get the chat unless it clearly is not one.
+      const gate = this.gated(customer.wa_id) ? conv.context.contact_gate?.verdict : "customer";
+      if (gate === "not_customer") return;
+      if (gate === "customer") {
+        const lang = conv.language ?? customer.preferred_language ?? "he";
+        await this.sendReply(conv, customer, settings.handoffExpectation[lang] ?? settings.handoffExpectation.he!, null, "system");
+      }
       await performHandoff(this.handoffDeps(), {
         ...this.handoffBase(conv, customer),
         reason: "processing_error",

@@ -32,6 +32,8 @@ export interface WaitingNotice {
   customerWaId: string;
   customerName: string | null;
   text: string | null;
+  /** The bot stayed quiet because it could not tell whether this is a customer. */
+  unsure?: boolean;
 }
 
 export interface HandoffNotifier {
@@ -102,20 +104,21 @@ export class StaffNotifier implements HandoffNotifier {
     // Also on WhatsApp, so staff can answer in plain words (the reply goes through the staff relay).
     const oneLine = (x: string) => x.replace(/\s+/g, " ").trim().slice(0, 300) || "-";
     const template = this.opts.handoffTemplate;
+    const what = n.unsure ? "Not sure this is a customer, bot did not answer" : "Customer replied";
     for (const num of this.opts.staffNumbers) {
       const send =
         template && this.opts.whatsapp.sendTemplate
           ? this.opts.whatsapp.sendTemplate.call(this.opts.whatsapp, num, template.name, template.language, [
               oneLine(`${who} (${replyWhere(n.customerWaId)})`),
-              "Customer replied",
+              what,
               oneLine(n.text ?? "(media or empty message)"),
             ])
-          : this.opts.whatsapp.sendText(num, `Customer replied: ${who}\n${truncate(n.text ?? "(media or empty message)", 500)}`);
+          : this.opts.whatsapp.sendText(num, `${what}: ${who}\n${truncate(n.text ?? "(media or empty message)", 500)}`);
       void send.then((r) => this.remember(r, num, n.conversationId)).catch((err) => this.opts.log.warn({ event: "staff_waiting_whatsapp_failed", err: String(err) }, "waiting alert on WhatsApp failed"));
     }
     await this.sendEmail(
-      `[BABITO] Customer waiting for staff: ${who}`,
-      `The chat is with staff (the bot is not answering) and the customer wrote again:\n\n${truncate(n.text ?? "(media or empty message)", 500)}${this.link(n.conversationId)}`,
+      n.unsure ? `[BABITO] Is this a customer? ${who}` : `[BABITO] Customer waiting for staff: ${who}`,
+      `${n.unsure ? "The bot could not tell whether this is a customer, so it did not answer" : "The chat is with staff (the bot is not answering) and the customer wrote again"}:\n\n${truncate(n.text ?? "(media or empty message)", 500)}${this.link(n.conversationId)}`,
     );
   }
 
