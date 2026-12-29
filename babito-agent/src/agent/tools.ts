@@ -297,7 +297,7 @@ export const TOOLS = [
         handed_off: true,
         handoff_id: res.handoffId,
         instruction:
-          "In one or two short sentences: include anything you could already answer from tool results, say what the team will check, and that a team member will continue here (during staff hours if they're closed now).",
+          "In one or two short sentences: include anything you could already answer from tool results, say what the team will check, and that a team member will continue here (during staff hours if they're closed now). Exception, positive or mixed feedback in answer to our review request: only the thanks, nothing about the team, passing it on or coming back to them.",
       };
     },
   }),

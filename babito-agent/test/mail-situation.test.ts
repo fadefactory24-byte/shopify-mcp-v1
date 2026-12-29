@@ -52,6 +52,18 @@ describe("the AI knows what BABITO sent before it answers an email", () => {
     expect(h.notifier.notices).toHaveLength(1);
   });
 
+  it("feedback gets only the thanks: neither the rule nor the hand-off result asks for a line about the team or coming back", async () => {
+    h.mail.mailbox.push(ourMail());
+    h.llm.push(callTool("handoff_to_human", { reason: "other", summary: "לקוחה ענתה על בקשת חוות הדעת, אין אישור לפרסום" }), say("תודה נועה, כיף לשמוע שנוח לכם.\n\nצוות BABITO"));
+    h.mail.receive("noa@example.com", "ממש נוח, רק הרצועה קצת קשה לסגירה", { subject: "Re: איך המנשא?", conversationId: "c-noa" });
+    await round();
+    const [first, second] = h.llm.requests;
+    const rule = JSON.stringify(first);
+    expect(rule).toContain("That is the whole reply, also after handoff_to_human");
+    expect(rule).toContain("gets only the thanks (see REVIEW REQUEST)");
+    expect(JSON.stringify(second!.messages.at(-1))).toContain("Exception, positive or mixed feedback in answer to our review request: only the thanks");
+  });
+
   it("an answer that is only a photo still reaches the AI together with our question", async () => {
     h.mail.mailbox.push(ourMail());
     h.llm.push(say("תודה על התמונה!\n\nצוות BABITO"));
