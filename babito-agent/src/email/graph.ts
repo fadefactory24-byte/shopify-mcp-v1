@@ -63,7 +63,9 @@ export interface MailApi {
   listWith(address: string): Promise<ThreadMail[]>;
   /** Reply in the thread of `messageId`; returns the sent message's (immutable) id. */
   reply(messageId: string, text: string): Promise<string>;
-  /** New email (no thread to reply to). */
+  /** New email to a customer (no thread to reply to). Stays in Sent Items; returns the sent message's (immutable) id. */
+  sendNew(to: string, subject: string, text: string): Promise<string>;
+  /** Internal alert email; not kept in Sent Items. */
   sendMail(to: string[], subject: string, text: string): Promise<void>;
   /** Flag the message and tag it for staff. */
   flagForStaff(messageId: string, category: string): Promise<void>;
@@ -231,6 +233,16 @@ export class GraphMailClient implements MailApi {
       body: JSON.stringify({ message: { body: { contentType: "Text", content: text } } }),
     });
     if (!draft?.id) throw new GraphError("Graph did not return the reply draft", 502);
+    await this.call(`/me/messages/${encodeURIComponent(draft.id)}/send`, { method: "POST" });
+    return draft.id as string;
+  }
+
+  async sendNew(to: string, subject: string, text: string): Promise<string> {
+    const draft = await this.call(`/me/messages`, {
+      method: "POST",
+      body: JSON.stringify({ subject, body: { contentType: "Text", content: text }, toRecipients: [{ emailAddress: { address: to } }] }),
+    });
+    if (!draft?.id) throw new GraphError("Graph did not return the new draft", 502);
     await this.call(`/me/messages/${encodeURIComponent(draft.id)}/send`, { method: "POST" });
     return draft.id as string;
   }

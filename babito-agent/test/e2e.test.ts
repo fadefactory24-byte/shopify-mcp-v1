@@ -782,6 +782,9 @@ describe("email channel (support mailbox)", () => {
     expect(cust).toEqual({ wa_id: "email:zohar.b.shimol@gmail.com", display_name: "זהר" });
     expect(h.mail.replies).toHaveLength(0); // never "reply" to Shopify's mailer
     expect(h.mail.mails).toEqual([{ to: ["zohar.b.shimol@gmail.com"], subject: "BABITO", text: "היי זהר, ההזמנה כבר בדרך אלייך.\nצוות BABITO" }]);
+
+    // The bot's own new email is in Sent Items too: the next poll must not take it for a staff reply.
+    expect((await h.email!.poll()).staffReplies).toBe(0);
   });
 
   it("a second email right after the bot's answer goes to staff, never a second (different) bot answer", async () => {

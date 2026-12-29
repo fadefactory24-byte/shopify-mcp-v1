@@ -343,6 +343,12 @@ export class FakeMail implements MailApi {
     this.sent.push({ id, toAddresses: [to], text, sentAt: new Date().toISOString() });
     return id;
   }
+  async sendNew(to: string, subject: string, text: string) {
+    const id = `sent-${++this.n}`;
+    this.mails.push({ to: [to], subject, text });
+    this.sent.push({ id, toAddresses: [to], text, sentAt: new Date().toISOString() });
+    return id;
+  }
   async sendMail(to: string[], subject: string, text: string) {
     this.mails.push({ to, subject, text });
   }

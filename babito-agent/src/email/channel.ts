@@ -298,8 +298,8 @@ export class EmailChannel {
     );
     const replyTo = rows[0]?.media?.kind === "contact_form" ? undefined : rows[0]?.wa_message_id;
     if (replyTo) return { waMessageId: await this.deps.mail.reply(replyTo, body) };
-    await this.deps.mail.sendMail([address], "BABITO", body);
-    return { waMessageId: `email-new-${this.now()}` };
+    // The real id, so the poll of Sent Items does not take the bot's own email for a staff reply.
+    return { waMessageId: await this.deps.mail.sendNew(address, "BABITO", body) };
   }
 
   /**

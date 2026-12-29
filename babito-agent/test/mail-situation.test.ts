@@ -262,6 +262,21 @@ describe("GraphMailClient: reading a conversation", () => {
     expect(calls.filter((x) => x.startsWith("POST"))).toHaveLength(1);
   });
 
+  it("a new email to a customer goes out as a draft that is sent, so it stays in Sent Items under a known id", async () => {
+    const seen: { path: string; body: string }[] = [];
+    const c = new GraphMailClient({
+      clientId: "cid", tenant: "organizations", seedRefreshToken: "seed", store: { load: async () => null, save: async () => {} },
+      fetchImpl: (async (u: string, init: RequestInit) => {
+        if (u.includes("/token")) return new Response(JSON.stringify({ access_token: "at", expires_in: 3600 }), { status: 200 });
+        seen.push({ path: new URL(u).pathname, body: String(init.body ?? "") });
+        return u.endsWith("/send") ? new Response(null, { status: 202 }) : new Response(JSON.stringify({ id: "new-1" }), { status: 201 });
+      }) as any,
+    });
+    expect(await c.sendNew("dana@example.com", "BABITO", "hello")).toBe("new-1");
+    expect(seen.map((x) => x.path)).toEqual(["/v1.0/me/messages", "/v1.0/me/messages/new-1/send"]);
+    expect(JSON.parse(seen[0]!.body)).toEqual({ subject: "BABITO", body: { contentType: "Text", content: "hello" }, toRecipients: [{ emailAddress: { address: "dana@example.com" } }] });
+  });
+
   it("details: full text and the kinds of files, never the files themselves", async () => {
     const { c, calls } = client((u) => (u.pathname.endsWith("/attachments") ? { value: [{ contentType: "Image/JPEG", isInline: false, size: 5 }] } : { conversationId: "c", body: { content: "a\nb" } }));
     expect(await c.getDetails("id/1")).toEqual({ conversationId: "c", fullText: "a\nb", attachments: [{ contentType: "image/jpeg", inline: false, size: 5 }] });
