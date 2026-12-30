@@ -40,6 +40,8 @@ const PLATFORM_DOMAINS = [
   "railway.com", "supabase.io", "supabase.com", "anthropic.com", "claude.com", "17track.net", "resend.dev", "stripe.com", "paypal.com",
   "linkedin.com", "tiktok.com", "amazonses.com", "sendgrid.net", "mailchimp.com", "mcsv.net",
 ];
+/** Companies we write to as a buyer (wholesale prices). Their answers are for the owner, never for the bot. */
+const TRADE_DOMAINS = ["davron.co.il"];
 const AUTO_SUBJECT = /^(automatic reply|auto(matic)?[- ]?reply|out of office|undeliverable|delivery status notification|תשובה אוטומטית|לא ניתן למסור|رد تلقائي)/i;
 
 /** Why an inbound email must not get an AI answer (automated, platform, loop risk), or null. */
@@ -50,6 +52,7 @@ export function skipReason(m: InboxMessage, mailbox: string): string | null {
   const [local, domain] = from.split("@") as [string, string];
   if (AUTOMATED_LOCAL.test(local)) return "automated_sender";
   if (PLATFORM_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`))) return "platform_sender";
+  if (TRADE_DOMAINS.some((d) => domain === d || domain.endsWith(`.${d}`))) return "trade_contact";
   const h = m.headers;
   const auto = (h["auto-submitted"] ?? "").toLowerCase();
   if (auto && auto !== "no") return "auto_submitted";
